@@ -16,6 +16,7 @@ Klik kanan ikon untuk keluar.
 
 1. `src/main.rs`: ikon, popup, mic. Suara jadi teks lewat Speech framework Apple (`id-ID`, diproses di server Apple). Mic terbuka hanya antara Mulai dan Berhenti, dan menutup sendiri tanpa menjalankan apa pun setelah 2 menit diam.
 2. `src/brain.rs`: teks dikirim ke model (API gaya OpenAI). Model memilih satu aksi per giliran, maksimal 30.
+   Pengingat: `src/remind.rs` menyimpan ke `~/Documents/Obsidian Vault/Jhon/Pengingat.md` dan mengeceknya tiap 30 detik.
 3. `src/mac.rs`: baca isi jendela depan lewat Accessibility, lalu klik atau ketik.
 
 ## Keputusan
@@ -30,6 +31,12 @@ Klik kanan ikon untuk keluar.
 - Model hanya melihat dua layar terakhir. Tiap aksi wajib punya `reason`, yang tetap ada di riwayat sebagai ingatannya. Tanpa itu dia lupa dan mengulang langkah.
 - Kalau Brave di depan, isi tab aktif dan judul semua tab ikut dikirim sejak langkah pertama.
 
+- Catatan Obsidian adalah satu-satunya data pengingat. Format: `- [ ] isi (@2026-12-26 10:00)`. `[x]` = beres, 🔔 = notif sudah dikirim. Edit di Obsidian ikut terbaca.
+- Pengecekan berkala dipakai, bukan jadwal notifikasi macOS, supaya yang lewat saat Mac tidur atau Jhon mati tetap muncul begitu nyala.
+- Kalau izin notifikasi mati, pengingat muncul di popup Jhon dan terbuka sampai ditutup. Izinnya harus dicek sendiri, karena macOS menerima notif tanpa error walaupun ditolak.
+- Tanpa jam = 10:00. Antara 00:00 dan 04:00, "besok" = tanggal hari ini.
+- Jhon mendaftar sebagai Login Item saat pengingat pertama disimpan.
+
 ## Uji
 
     cargo test
@@ -42,3 +49,4 @@ Halaman palsu ini meniru WhatsApp. Pesan yang "terkirim" muncul di log server se
 
 - 25 Des 2026: versi pertama. Lolos di halaman palsu lewat perintah tertulis. Belum terbukti: suara (log Jhon tidak mencatat pemakaian mic saat diuji), WhatsApp asli, dan Grok (saldo provider di 9router habis, sementara memakai `project-manager`).
 - 25 Des 2026: tombol Mulai/Berhenti. Perbaikan tab berserakan: "buka youtube, terus channel, terus video terakhir" dari 3 tab jadi 1. Suara versi pertama terbukti jalan dari log. Alur Mulai/Berhenti dengan mic asli belum diuji.
+- 25 Des 2026: pengingat lewat Obsidian dan notifikasi Mac. Lolos: dua pengingat dalam satu kalimat, tidak terkirim dua kali, dan pengingat yang lewat saat Jhon mati muncul di popup. Banner macOS belum terbukti, karena izinnya masih tercatat Denied. Belum didukung: pengingat berulang. Belum diuji: restart Mac sungguhan.

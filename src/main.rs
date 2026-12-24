@@ -2,6 +2,7 @@
 
 mod brain;
 mod mac;
+mod remind;
 
 use block2::RcBlock;
 use brain::Run;
@@ -26,6 +27,10 @@ use objc2_foundation::{
     ns_string,
 };
 use objc2_speech::*;
+use objc2_user_notifications::{
+    UNNotification, UNNotificationPresentationOptions, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
+};
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
@@ -50,6 +55,7 @@ pub enum Phase {
     Confirm,
     Done,
     Failed,
+    Reminder,
 }
 
 /// Shared between the UI, the speech callback and the agent thread.
@@ -240,7 +246,29 @@ define_class!(
     unsafe impl NSObjectProtocol for Controller {}
     unsafe impl NSApplicationDelegate for Controller {}
 
+    unsafe impl UNUserNotificationCenterDelegate for Controller {
+        /// Without this macOS hides reminders while Jhon itself is the active app.
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _n: &UNNotification,
+            done: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            done.call((UNNotificationPresentationOptions::Banner
+                | UNNotificationPresentationOptions::List
+                | UNNotificationPresentationOptions::Sound,));
+        }
+    }
+
     impl Controller {
+        #[unsafe(method(checkReminders:))]
+        fn check_reminders(&self, _s: Option<&AnyObject>) {
+            // The answer arrives on another thread, so a popup shows up on the next round.
+            remind::check();
+            self.render();
+        }
+
         #[unsafe(method(clicked:))]
         fn clicked(&self, _s: Option<&AnyObject>) {
             let app = NSApplication::sharedApplication(self.mtm());
@@ -417,7 +445,9 @@ impl Controller {
     fn press_main(&self) {
         let phase = STATE.lock().unwrap().phase;
         match phase {
-            Phase::Idle | Phase::Ready | Phase::Done | Phase::Failed => self.listen(),
+            Phase::Idle | Phase::Ready | Phase::Done | Phase::Failed | Phase::Reminder => {
+                self.listen()
+            }
             Phase::Listening => {
                 if let Some(m) = self.ivars().mic.borrow().as_ref() {
                     m.close();
@@ -536,6 +566,7 @@ impl Controller {
             Phase::Confirm => ("Lanjutkan ini?", "exclamationmark.circle.fill"),
             Phase::Done => ("Selesai", "checkmark.circle.fill"),
             Phase::Failed => ("Berhenti", "xmark.circle.fill"),
+            Phase::Reminder => ("Pengingat", "bell.fill"),
         };
         if let Some(b) = ui.item.button(self.mtm()) {
             let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -558,15 +589,17 @@ impl Controller {
             NSColor::secondaryLabelColor()
         };
         ui.detail.setTextColor(Some(&color));
-        ui.main
-            .setHidden(matches!(phase, Phase::Working | Phase::Finishing));
+        ui.main.setHidden(matches!(
+            phase,
+            Phase::Working | Phase::Finishing | Phase::Reminder
+        ));
         ui.main.setTitle(match phase {
             Phase::Listening => ns_string!("Berhenti"),
             Phase::Confirm => ns_string!("Lanjut"),
             _ => ns_string!("Mulai"),
         });
         ui.close.setTitle(match phase {
-            Phase::Ready | Phase::Done | Phase::Failed => ns_string!("Tutup"),
+            Phase::Ready | Phase::Done | Phase::Failed | Phase::Reminder => ns_string!("Tutup"),
             _ => ns_string!("Batal"),
         });
 
@@ -621,6 +654,20 @@ fn main() {
     let jhon = Controller::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*jhon)));
     jhon.render();
+
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    center.setDelegate(Some(ProtocolObject::from_ref(&*jhon)));
+    remind::check();
+    let clock = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            30.0,
+            &jhon,
+            sel!(checkReminders:),
+            None,
+            true,
+        )
+    };
+    clock.setTolerance(10.0);
 
     let keys = GlobalHotKeyManager::new().expect("hotkey manager");
     if let Err(e) = keys.register(HotKey::new(Some(Modifiers::ALT), Code::Space)) {
