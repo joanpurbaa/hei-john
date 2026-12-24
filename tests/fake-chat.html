@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<title>Chat Palsu Jhon</title>
+<style>
+  body { font: 15px system-ui; margin: 0; display: grid; grid-template-columns: 300px 1fr; height: 100vh }
+  nav { border-right: 1px solid #ccc; padding: 12px } main { padding: 12px }
+  [contenteditable] { border: 1px solid #888; padding: 8px; min-height: 20px; margin: 8px 0 }
+  .row { padding: 12px; cursor: pointer } .row:hover { background: #eee }
+</style>
+<nav>
+  <div id="search" contenteditable role="textbox" aria-label="Cari atau mulai chat baru"></div>
+  <div id="list"></div>
+</nav>
+<main id="chat">Pilih chat</main>
+<script>
+  // Offline stand-in for WhatsApp Web: search, contact list, composer, Send button.
+  const names = ["Budi", "Yosephine", "Yosef", "Ibu"];
+  const list = document.getElementById("list"), search = document.getElementById("search");
+  const chat = document.getElementById("chat");
+  function render() {
+    const q = search.textContent.trim().toLowerCase();
+    list.replaceChildren(...names.filter(n => n.toLowerCase().includes(q)).map(n => {
+      const d = document.createElement("div");
+      d.className = "row";
+      d.innerHTML = `<span>${n}</span>`;
+      d.onclick = () => openChat(n);
+      return d;
+    }));
+  }
+  function openChat(n) {
+    chat.innerHTML = `<h2>${n}</h2><div id="log"></div>
+      <div id="msg" contenteditable role="textbox" aria-label="Ketik pesan ke ${n}"></div>
+      <button aria-label="Kirim"><svg width="24" height="24"><circle cx="12" cy="12" r="10"/></svg></button>`;
+    const msg = document.getElementById("msg");
+    const send = () => {
+      if (!msg.textContent.trim()) return;
+      const p = document.createElement("p");
+      p.textContent = "Terkirim: " + msg.textContent;
+      document.getElementById("log").append(p);
+      fetch("/sent?to=" + encodeURIComponent(n) + "&text=" + encodeURIComponent(msg.textContent)).catch(() => {});
+      msg.textContent = "";
+    };
+    chat.querySelector("button").onclick = send;
+    msg.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); send(); } };
+  }
+  search.oninput = render;
+  render();
+</script>
