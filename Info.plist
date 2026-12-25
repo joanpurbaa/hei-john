@@ -12,6 +12,5 @@
 	<key>LSUIElement</key><true/>
 	<key>NSDocumentsFolderUsageDescription</key><string>Jhon menyimpan pengingat di catatan Obsidian lu.</string>
 	<key>NSMicrophoneUsageDescription</key><string>Jhon mendengar perintah suara saat lu mengaktifkannya.</string>
-	<key>NSSpeechRecognitionUsageDescription</key><string>Jhon mengubah suara jadi teks perintah.</string>
 </dict>
 </plist>

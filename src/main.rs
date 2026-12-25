@@ -1,7 +1,9 @@
 //! Jhon: menu bar voice assistant. Click the icon, press Mulai, speak, press Berhenti, Jhon does it.
 
 mod brain;
+mod hear;
 mod mac;
+mod memory;
 mod remind;
 
 use block2::RcBlock;
@@ -10,38 +12,36 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
 };
+use hear::Mic;
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject},
     sel,
 };
 use objc2_app_kit::*;
-use objc2_avf_audio::{
-    AVAudioApplication, AVAudioApplicationRecordPermission, AVAudioEngine, AVAudioPCMBuffer,
-    AVAudioTime,
-};
+use objc2_avf_audio::{AVAudioApplication, AVAudioApplicationRecordPermission};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSError, NSLocale, NSObject, NSObjectProtocol, NSString, NSTimer, NSUserDefaults,
-    ns_string,
+    NSEdgeInsets, NSObject, NSObjectProtocol, NSString, NSTimer, NSUserDefaults, ns_string,
 };
-use objc2_speech::*;
 use objc2_user_notifications::{
     UNNotification, UNNotificationPresentationOptions, UNUserNotificationCenter,
     UNUserNotificationCenterDelegate,
 };
 use std::{
-    cell::{Cell, RefCell},
-    ptr::NonNull,
+    cell::RefCell,
+    os::fd::AsRawFd,
+    path::PathBuf,
     sync::{Mutex, atomic::Ordering::SeqCst},
     time::{Duration, Instant},
 };
 
 const W: f64 = 340.0;
-const H: f64 = 196.0;
-/// After Berhenti, how long to wait for the last words to be transcribed.
-const LAST_WORDS: Duration = Duration::from_secs(2);
+/// Width of the text inside the popup.
+const TEXT_W: f64 = W - 32.0;
+/// Steps shown at once. A longer plan scrolls along with the current step.
+const ROWS: usize = 8;
 /// A forgotten microphone closes itself, without running anything.
 const FORGOTTEN: Duration = Duration::from_secs(120);
 
@@ -53,6 +53,8 @@ pub enum Phase {
     Finishing,
     Working,
     Confirm,
+    /// Paused until the user does something.
+    Waiting,
     Done,
     Failed,
     Reminder,
@@ -62,36 +64,39 @@ pub enum Phase {
 pub struct State {
     phase: Phase,
     heard: String,
-    /// Finished sentences. `heard` is this plus the sentence being spoken.
-    kept: String,
     detail: String,
+    /// The plan, and the index of the step being worked on.
+    pub steps: Vec<String>,
+    pub step: usize,
     since: Option<Instant>,
-    /// Counts recognition sessions, so a replaced one cannot write here any more.
+    /// Counts recordings, so the text of a cancelled one is ignored.
     session: u32,
-    /// The current recognition session ended.
-    ended: bool,
-}
-
-/// Speech restarts its text after a pause. Returns the finished part when that happened.
-fn restarted(before: &str, now: &str) -> bool {
-    before.split_whitespace().count() >= 2 && now.chars().count() * 2 < before.chars().count()
-}
-
-fn join(a: &str, b: &str) -> String {
-    format!("{a} {b}").trim().to_owned()
+    /// What Whisper made of the last recording.
+    text: Option<Result<String, String>>,
+    /// Microphone level and time, for the popup.
+    meter: String,
 }
 
 impl State {
-    fn hear(&mut self, text: &str) {
-        let before = self.heard[self.kept.len()..].trim().to_owned();
-        if text.is_empty() || text == before {
-            return;
+    const fn new() -> Self {
+        State {
+            phase: Phase::Idle,
+            heard: String::new(),
+            detail: String::new(),
+            steps: Vec::new(),
+            step: 0,
+            since: None,
+            session: 0,
+            text: None,
+            meter: String::new(),
         }
-        if restarted(&before, text) {
-            self.kept = self.heard.clone();
-        }
-        self.heard = join(&self.kept, text);
-        self.since = Some(Instant::now());
+    }
+
+    /// Forgets the previous command.
+    fn clear(&mut self) {
+        self.heard.clear();
+        self.steps.clear();
+        self.step = 0;
     }
 
     pub fn set(&mut self, phase: Phase, detail: String) {
@@ -101,122 +106,7 @@ impl State {
     }
 }
 
-pub static STATE: Mutex<State> = Mutex::new(State {
-    phase: Phase::Idle,
-    heard: String::new(),
-    kept: String::new(),
-    detail: String::new(),
-    since: None,
-    session: 0,
-    ended: false,
-});
-
-struct Mic {
-    engine: Retained<AVAudioEngine>,
-    request: Retained<SFSpeechAudioBufferRecognitionRequest>,
-    task: Retained<SFSpeechRecognitionTask>,
-    open: Cell<bool>,
-}
-
-impl Mic {
-    fn start() -> Result<Mic, String> {
-        unsafe {
-            let locale = NSLocale::initWithLocaleIdentifier(NSLocale::alloc(), ns_string!("id-ID"));
-            let rec = SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale)
-                .filter(|r| r.isAvailable())
-                .ok_or("Speech bahasa Indonesia tidak tersedia, cek internet")?;
-            let request = SFSpeechAudioBufferRecognitionRequest::new();
-            request.setShouldReportPartialResults(true);
-            request.setContextualStrings(&NSArray::from_retained_slice(
-                &[
-                    "WhatsApp",
-                    "WA",
-                    "chat",
-                    "YouTube",
-                    "channel",
-                    "Brave",
-                    "Jhon",
-                    "I love you",
-                ]
-                .map(NSString::from_str),
-            ));
-            let engine = AVAudioEngine::new();
-            let input = engine.inputNode();
-            let format = input.outputFormatForBus(0);
-            if format.sampleRate() == 0.0 || format.channelCount() == 0 {
-                return Err("Mikrofon tidak ditemukan".into());
-            }
-            let sink = request.clone();
-            let tap = RcBlock::new(
-                move |buf: NonNull<AVAudioPCMBuffer>, _: NonNull<AVAudioTime>| {
-                    sink.appendAudioPCMBuffer(buf.as_ref());
-                },
-            );
-            input.installTapOnBus_bufferSize_format_block(
-                0,
-                1024,
-                Some(&format),
-                RcBlock::as_ptr(&tap),
-            );
-            engine.prepare();
-            engine
-                .startAndReturnError()
-                .map_err(|e| e.localizedDescription().to_string())?;
-            let (session, started) = {
-                let mut s = STATE.lock().unwrap();
-                s.session += 1;
-                s.ended = false;
-                s.kept = s.heard.clone();
-                (s.session, Instant::now())
-            };
-            let on_result = RcBlock::new(
-                move |res: *mut SFSpeechRecognitionResult, err: *mut NSError| {
-                    let mut s = STATE.lock().unwrap();
-                    let live = matches!(s.phase, Phase::Listening | Phase::Finishing);
-                    if s.session != session || !live {
-                        return;
-                    }
-                    if let Some(r) = res.as_ref() {
-                        s.hear(&r.bestTranscription().formattedString().to_string());
-                        s.ended |= r.isFinal();
-                    } else if let Some(e) = err.as_ref() {
-                        // Long silence also ends a session. Only an instant error is a real failure.
-                        if s.phase == Phase::Listening && started.elapsed().as_secs() < 2 {
-                            let why = format!("Speech: {}", e.localizedDescription());
-                            s.set(Phase::Failed, why);
-                        }
-                        s.ended = true;
-                    }
-                },
-            );
-            let task = rec.recognitionTaskWithRequest_resultHandler(&request, &on_result);
-            Ok(Mic {
-                engine,
-                request,
-                task,
-                open: Cell::new(true),
-            })
-        }
-    }
-
-    /// Closes the microphone but lets the recogniser finish the last words.
-    fn close(&self) {
-        if self.open.replace(false) {
-            unsafe {
-                self.engine.inputNode().removeTapOnBus(0);
-                self.engine.stop();
-                self.request.endAudio();
-            }
-        }
-    }
-}
-
-impl Drop for Mic {
-    fn drop(&mut self) {
-        self.close();
-        unsafe { self.task.cancel() };
-    }
-}
+pub static STATE: Mutex<State> = Mutex::new(State::new());
 
 struct Ui {
     item: Retained<NSStatusItem>,
@@ -224,7 +114,12 @@ struct Ui {
     panel: Retained<NSPanel>,
     title: Retained<NSTextField>,
     heard: Retained<NSTextField>,
+    steps: Vec<Retained<NSTextField>>,
     detail: Retained<NSTextField>,
+    /// Red box with what the user has to do.
+    hint: Retained<NSStackView>,
+    hint_text: Retained<NSTextField>,
+    stack: Retained<NSStackView>,
     close: Retained<NSButton>,
     main: Retained<NSButton>,
 }
@@ -282,9 +177,11 @@ define_class!(
                 ui.item.setMenu(None);
             } else {
                 let phase = STATE.lock().unwrap().phase;
-                if phase == Phase::Idle {
+                // A stray click must not throw away a running task. Only Batal does.
+                if matches!(phase, Phase::Working | Phase::Confirm | Phase::Waiting) {
+                } else if phase == Phase::Idle {
                     let mut s = STATE.lock().unwrap();
-                    s.heard.clear();
+                    s.clear();
                     s.set(Phase::Ready, "Klik Mulai, lalu ucapkan perintah.".into());
                     drop(s);
                     self.render();
@@ -316,24 +213,39 @@ define_class!(
 
         #[unsafe(method(tick:))]
         fn tick(&self, _s: Option<&AnyObject>) {
-            let (phase, quiet, heard, len, ended) = {
+            let (phase, quiet, len, planned) = {
                 let s = STATE.lock().unwrap();
                 let quiet = s.since.map(|t| t.elapsed()).unwrap_or_default();
-                (s.phase, quiet, s.heard.clone(), s.detail.chars().count(), s.ended)
+                let len = s.detail.chars().count() as u64;
+                (s.phase, quiet, len, !s.steps.is_empty())
             };
             match phase {
                 Phase::Listening if quiet > FORGOTTEN => self.fail("Mic ditutup karena lama diam"),
-                // Recognition sessions end by themselves on long commands. Keep listening.
-                Phase::Listening if ended => self.open_mic(),
-                Phase::Finishing if ended || quiet > LAST_WORDS => {
-                    if heard.is_empty() {
-                        self.fail("Tidak ada suara yang terdengar")
-                    } else {
-                        self.execute(heard)
+                Phase::Listening => {
+                    if let Some(m) = self.ivars().mic.borrow().as_ref() {
+                        let (level, talking) = m.level();
+                        let bars = ((level + 60.0) / 6.0).clamp(0.0, 8.0) as usize;
+                        let mut s = STATE.lock().unwrap();
+                        s.meter = format!("{}{}", "▮".repeat(bars), "▯".repeat(8 - bars));
+                        if talking {
+                            s.since = Some(Instant::now());
+                        }
+                    }
+                    self.render();
+                }
+                Phase::Finishing => {
+                    let text = STATE.lock().unwrap().text.take();
+                    match text {
+                        Some(Ok(t)) => self.execute(t),
+                        Some(Err(e)) => self.fail(&e),
+                        None => self.render(),
                     }
                 }
-                Phase::Done if quiet > Duration::from_secs(5) => self.stop_now(),
-                Phase::Failed if quiet > Duration::from_secs(6 + len as u64 / 20) => self.stop_now(),
+                Phase::Done if quiet > Duration::from_secs(6 + len / 15) => self.stop_now(),
+                // An unfinished task stays visible until the user has read why.
+                Phase::Failed if !planned && quiet > Duration::from_secs(6 + len / 15) => {
+                    self.stop_now()
+                }
                 _ => self.render(),
             }
         }
@@ -372,7 +284,7 @@ impl Controller {
         // Non-activating: clicking the popup must not steal focus from the app Jhon is driving.
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
-            rect(0.0, 0.0, W, H),
+            rect(0.0, 0.0, W, 200.0),
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
             NSBackingStoreType::Buffered,
             false,
@@ -387,8 +299,10 @@ impl Controller {
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
-        let bg =
-            NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), rect(0.0, 0.0, W, H));
+        let bg = NSVisualEffectView::initWithFrame(
+            NSVisualEffectView::alloc(mtm),
+            rect(0.0, 0.0, W, 200.0),
+        );
         bg.setMaterial(NSVisualEffectMaterial::Popover);
         bg.setState(NSVisualEffectState::Active);
         bg.setWantsLayer(true);
@@ -397,37 +311,95 @@ impl Controller {
             let _: () = unsafe { msg_send![&*l, setMasksToBounds: true] };
         }
 
-        let label = |frame, size: f64, bold: bool, dim: bool, lines| {
+        let label = |width: f64, size: f64, bold: bool, lines| {
             let t = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-            t.setFrame(frame);
             t.setSelectable(false);
             t.setMaximumNumberOfLines(lines);
+            t.setPreferredMaxLayoutWidth(width);
+            if let Some(c) = t.cell() {
+                c.setTruncatesLastVisibleLine(true);
+            }
             let font = if bold {
                 NSFont::boldSystemFontOfSize(size)
             } else {
                 NSFont::systemFontOfSize(size)
             };
             t.setFont(Some(&font));
-            if dim {
-                t.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            }
-            bg.addSubview(&t);
             t
         };
-        let title = label(rect(16.0, H - 36.0, W - 32.0, 20.0), 13.0, true, false, 1);
-        let heard = label(rect(16.0, H - 96.0, W - 32.0, 56.0), 14.0, false, false, 3);
-        let detail = label(rect(16.0, 46.0, W - 32.0, 50.0), 12.0, false, true, 3);
-        let button = |text: &NSString, action, x| {
+        let row = |insets| {
+            let r = NSStackView::new(mtm);
+            r.setEdgeInsets(insets);
+            r.widthAnchor()
+                .constraintEqualToConstant(TEXT_W)
+                .setActive(true);
+            r
+        };
+        let insets = |v, h| NSEdgeInsets {
+            top: v,
+            left: h,
+            bottom: v,
+            right: h,
+        };
+
+        let title = label(TEXT_W, 13.0, true, 1);
+        let heard = label(TEXT_W, 14.0, false, 3);
+        let steps: Vec<_> = (0..ROWS).map(|_| label(TEXT_W, 13.0, false, 2)).collect();
+        let detail = label(TEXT_W, 12.0, false, 4);
+
+        let hint_text = label(TEXT_W - 24.0, 13.0, true, 6);
+        hint_text.setTextColor(Some(&NSColor::whiteColor()));
+        let hint = row(insets(9.0, 12.0));
+        hint.addArrangedSubview(&hint_text);
+        hint.setWantsLayer(true);
+        if let Some(l) = hint.layer() {
+            // Darker than the system red, so white text stays readable.
+            let red = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.11, 0.11, 1.0).CGColor();
+            let _: () = unsafe { msg_send![&*l, setBackgroundColor: &*red] };
+            let _: () = unsafe { msg_send![&*l, setCornerRadius: 9.0f64] };
+        }
+
+        let button = |text: &NSString, action| {
             let b = unsafe {
                 NSButton::buttonWithTitle_target_action(text, Some(self), Some(action), mtm)
             };
-            b.setFrame(rect(x, 10.0, 96.0, 28.0));
-            bg.addSubview(&b);
+            b.widthAnchor()
+                .constraintEqualToConstant(92.0)
+                .setActive(true);
             b
         };
-        let main = button(ns_string!("Mulai"), sel!(pressMain:), W - 108.0);
+        let main = button(ns_string!("Mulai"), sel!(pressMain:));
         main.setBezelColor(Some(&NSColor::controlAccentColor()));
-        let close = button(ns_string!("Tutup"), sel!(stop:), W - 208.0);
+        let close = button(ns_string!("Tutup"), sel!(stop:));
+        let buttons = row(insets(0.0, 0.0));
+        buttons.addView_inGravity(&close, NSStackViewGravity::Trailing);
+        buttons.addView_inGravity(&main, NSStackViewGravity::Trailing);
+
+        // Hidden rows take no space, so the popup is exactly as tall as what it shows.
+        let stack = NSStackView::new(mtm);
+        stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+        stack.setAlignment(NSLayoutAttribute::Leading);
+        stack.setSpacing(7.0);
+        stack.setEdgeInsets(insets(14.0, 16.0));
+        for v in [&title, &heard].into_iter().chain(&steps).chain([&detail]) {
+            stack.addArrangedSubview(v);
+        }
+        stack.addArrangedSubview(&hint);
+        stack.addArrangedSubview(&buttons);
+        stack.setCustomSpacing_afterView(12.0, &heard);
+        stack.setCustomSpacing_afterView(12.0, &detail);
+        stack.setCustomSpacing_afterView(12.0, &hint);
+        stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+        bg.addSubview(&stack);
+        for c in [
+            stack.topAnchor().constraintEqualToAnchor(&bg.topAnchor()),
+            stack
+                .leadingAnchor()
+                .constraintEqualToAnchor(&bg.leadingAnchor()),
+            stack.widthAnchor().constraintEqualToConstant(W),
+        ] {
+            c.setActive(true);
+        }
         panel.setContentView(Some(&bg));
         Ui {
             item,
@@ -435,7 +407,11 @@ impl Controller {
             panel,
             title,
             heard,
+            steps,
             detail,
+            hint,
+            hint_text,
+            stack,
             close,
             main,
         }
@@ -449,17 +425,36 @@ impl Controller {
                 self.listen()
             }
             Phase::Listening => {
-                if let Some(m) = self.ivars().mic.borrow().as_ref() {
-                    m.close();
+                let file = self.ivars().mic.borrow().as_ref().and_then(|m| m.finish());
+                match file {
+                    Some(f) => self.understand(f),
+                    None => self.fail("Tidak ada suara yang terdengar"),
                 }
-                let mut s = STATE.lock().unwrap();
-                s.set(Phase::Finishing, "Memproses ucapan…".into());
-                drop(s);
-                self.render();
             }
-            Phase::Confirm => self.ivars().run.borrow().send_now.store(true, SeqCst),
+            Phase::Confirm | Phase::Waiting => {
+                self.ivars().run.borrow().send_now.store(true, SeqCst)
+            }
             Phase::Working | Phase::Finishing => {}
         }
+    }
+
+    /// Turns a recording into text on another thread. `tick` picks up the answer.
+    fn understand(&self, file: PathBuf) {
+        let session = {
+            let mut s = STATE.lock().unwrap();
+            s.session += 1;
+            s.text = None;
+            s.set(Phase::Finishing, "Memahami ucapan…".into());
+            s.session
+        };
+        std::thread::spawn(move || {
+            let text = hear::transcribe(&file);
+            let mut s = STATE.lock().unwrap();
+            if s.session == session {
+                s.text = Some(text);
+            }
+        });
+        self.render();
     }
 
     fn stop_now(&self) {
@@ -490,14 +485,6 @@ impl Controller {
             return None;
         }
         unsafe {
-            match SFSpeechRecognizer::authorizationStatus() {
-                SFSpeechRecognizerAuthorizationStatus::Authorized => {}
-                SFSpeechRecognizerAuthorizationStatus::NotDetermined => {
-                    SFSpeechRecognizer::requestAuthorization(&RcBlock::new(|_| {}));
-                    return Some("Izinkan Speech Recognition, lalu coba lagi.");
-                }
-                _ => return Some("Nyalakan Jhon di Privacy & Security > Speech Recognition."),
-            }
             match AVAudioApplication::sharedInstance().recordPermission() {
                 AVAudioApplicationRecordPermission::Granted => None,
                 AVAudioApplicationRecordPermission::Undetermined => {
@@ -511,18 +498,14 @@ impl Controller {
     }
 
     fn listen(&self) {
-        STATE.lock().unwrap().heard.clear();
+        STATE.lock().unwrap().clear();
         if let Some(m) = self.missing_permission(true) {
             return self.fail(m);
         }
         STATE.lock().unwrap().set(
             Phase::Listening,
-            "Mic terbuka. Klik Berhenti kalau perintah sudah selesai.".into(),
+            "Klik Berhenti kalau perintah sudah selesai.".into(),
         );
-        self.open_mic();
-    }
-
-    fn open_mic(&self) {
         self.ivars().mic.replace(None);
         match Mic::start() {
             Ok(m) => {
@@ -535,8 +518,14 @@ impl Controller {
 
     fn execute(&self, command: String) {
         self.ivars().mic.replace(None);
-        eprintln!("heard: {command}");
-        STATE.lock().unwrap().heard = command.clone();
+        let raw = command;
+        let command = memory::fix(&raw);
+        eprintln!("heard: {raw}\n  read as: {command}");
+        {
+            let mut s = STATE.lock().unwrap();
+            s.clear();
+            s.heard = command.clone();
+        }
         let d = NSUserDefaults::standardUserDefaults();
         let get =
             |k: &NSString, or: &str| d.stringForKey(k).map_or(or.to_owned(), |s| s.to_string());
@@ -551,9 +540,13 @@ impl Controller {
     }
 
     fn render(&self) {
-        let (phase, heard, detail) = {
+        let (phase, heard, detail, steps, step) = {
             let s = STATE.lock().unwrap();
-            (s.phase, s.heard.clone(), s.detail.clone())
+            let detail = match s.phase {
+                Phase::Listening => format!("{}\n{}", s.meter, s.detail),
+                _ => s.detail.clone(),
+            };
+            (s.phase, s.heard.clone(), detail, s.steps.clone(), s.step)
         };
         let ui = self.ivars().ui.borrow();
         let Some(ui) = ui.as_ref() else { return };
@@ -564,8 +557,9 @@ impl Controller {
             Phase::Finishing => ("Sebentar", "waveform.circle.fill"),
             Phase::Working => ("Jhon bekerja", "ellipsis.circle.fill"),
             Phase::Confirm => ("Lanjutkan ini?", "exclamationmark.circle.fill"),
+            Phase::Waiting => ("Jhon butuh lu", "exclamationmark.triangle.fill"),
             Phase::Done => ("Selesai", "checkmark.circle.fill"),
-            Phase::Failed => ("Berhenti", "xmark.circle.fill"),
+            Phase::Failed => ("Belum selesai", "xmark.circle.fill"),
             Phase::Reminder => ("Pengingat", "bell.fill"),
         };
         if let Some(b) = ui.item.button(self.mtm()) {
@@ -581,9 +575,46 @@ impl Controller {
         let tail: String = heard.chars().skip(skip).collect();
         let tail = if skip > 0 { format!("…{tail}") } else { tail };
         ui.heard.setStringValue(&NSString::from_str(&tail));
-        ui.detail.setStringValue(&NSString::from_str(&detail));
-        // Who and what is about to be sent must be easy to read.
-        let color = if phase == Phase::Confirm {
+        ui.heard.setHidden(tail.is_empty());
+
+        // Done, current and coming steps differ by symbol too, not only by brightness.
+        let from = step
+            .saturating_sub(ROWS - 3)
+            .min(steps.len().saturating_sub(ROWS));
+        for (i, row) in ui.steps.iter().enumerate() {
+            let n = from + i;
+            row.setHidden(n >= steps.len());
+            let Some(text) = steps.get(n) else { continue };
+            let done = phase == Phase::Done || n < step;
+            let (dot, alpha) = match (done, n == step) {
+                (true, _) => ("✓", 0.7),
+                (_, true) if phase == Phase::Failed => ("✕", 1.0),
+                (_, true) => ("●", 1.0),
+                _ => ("○", 0.4),
+            };
+            row.setStringValue(&NSString::from_str(&format!("{dot}  {text}")));
+            row.setAlphaValue(alpha);
+            let font = if n == step && !done {
+                NSFont::boldSystemFontOfSize(13.0)
+            } else {
+                NSFont::systemFontOfSize(13.0)
+            };
+            row.setFont(Some(&font));
+        }
+
+        let red = matches!(phase, Phase::Waiting | Phase::Failed) && !detail.is_empty();
+        ui.hint.setHidden(!red);
+        ui.detail.setHidden(red || detail.is_empty());
+        for row in &ui.steps {
+            ui.stack.setCustomSpacing_afterView(7.0, row);
+        }
+        if let Some(last) = ui.steps.get(steps.len().min(ROWS).wrapping_sub(1)) {
+            ui.stack.setCustomSpacing_afterView(12.0, last);
+        }
+        let field = if red { &ui.hint_text } else { &ui.detail };
+        field.setStringValue(&NSString::from_str(&detail));
+        // Who and what is about to be sent, and the answer, must be easy to read.
+        let color = if matches!(phase, Phase::Confirm | Phase::Done) {
             NSColor::labelColor()
         } else {
             NSColor::secondaryLabelColor()
@@ -595,13 +626,22 @@ impl Controller {
         ));
         ui.main.setTitle(match phase {
             Phase::Listening => ns_string!("Berhenti"),
-            Phase::Confirm => ns_string!("Lanjut"),
+            Phase::Confirm | Phase::Waiting => ns_string!("Lanjut"),
             _ => ns_string!("Mulai"),
         });
         ui.close.setTitle(match phase {
             Phase::Ready | Phase::Done | Phase::Failed | Phase::Reminder => ns_string!("Tutup"),
             _ => ns_string!("Batal"),
         });
+
+        let h = ui.stack.fittingSize().height;
+        let mut frame = ui.panel.frame();
+        if (frame.size.height - h).abs() > 0.5 {
+            // Grows downwards, away from the menu bar.
+            frame.origin.y += frame.size.height - h;
+            frame.size.height = h;
+            ui.panel.setFrame_display(frame, true);
+        }
 
         // The timer exists only while the popup is open, so an idle Jhon uses no CPU.
         let mut timer = self.ivars().timer.borrow_mut();
@@ -641,13 +681,37 @@ impl Controller {
         let x = win.map_or(right, |w| {
             w.frame().origin.x + w.frame().size.width / 2.0 - W / 2.0
         });
-        let y = area.origin.y + area.size.height - H - 6.0;
+        let y = area.origin.y + area.size.height - ui.panel.frame().size.height - 6.0;
         ui.panel
             .setFrameOrigin(CGPoint::new(x.min(right).max(area.origin.x + 8.0), y));
     }
 }
 
+/// Jhon starts from Login Items, where stderr goes nowhere. Without a log, failures cannot be traced.
+fn log_to_file() {
+    unsafe extern "C" {
+        fn dup2(from: i32, to: i32) -> i32;
+    }
+    let Some(home) = std::env::home_dir() else {
+        return;
+    };
+    let path = home.join("Library/Logs/Jhon.log");
+    let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path);
+    if let Ok(f) = file {
+        if big {
+            let _ = f.set_len(0);
+        }
+        unsafe { dup2(f.as_raw_fd(), 2) };
+        eprintln!("--- start {}", remind::now());
+    }
+}
+
 fn main() {
+    log_to_file();
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -684,44 +748,15 @@ fn main() {
         }
     }));
 
-    // `open Jhon.app --args --text "buka wa"` runs a typed command, for testing without a mic.
-    let mut args = std::env::args().skip_while(|a| a != "--text").skip(1);
-    if let Some(cmd) = args.next() {
-        match jhon.missing_permission(false) {
-            Some(m) => jhon.fail(m),
-            None => jhon.execute(cmd),
-        }
+    // Tests without a mic: `open Jhon.app --args --text "buka wa"`, or `--hear FILE.wav`.
+    let arg = |name: &str| std::env::args().skip_while(|a| a != name).nth(1);
+    if let Some(m) = (arg("--text").or(arg("--hear"))).and_then(|_| jhon.missing_permission(false))
+    {
+        jhon.fail(m);
+    } else if let Some(cmd) = arg("--text") {
+        jhon.execute(cmd);
+    } else if let Some(f) = arg("--hear") {
+        jhon.understand(f.into());
     }
     app.run();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn speech_survives_pauses_and_corrections() {
-        let mut s = State {
-            phase: Phase::Listening,
-            heard: String::new(),
-            kept: String::new(),
-            detail: String::new(),
-            since: None,
-            session: 1,
-            ended: false,
-        };
-        for t in [
-            "buka",
-            "buka YouTube",
-            "buka YouTube terus",
-            "buka YouTube lalu",
-        ] {
-            s.hear(t);
-        }
-        assert_eq!(s.heard, "buka YouTube lalu");
-        for t in ["cari", "cari channel"] {
-            s.hear(t);
-        }
-        assert_eq!(s.heard, "buka YouTube lalu cari channel");
-    }
 }

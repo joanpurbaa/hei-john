@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<title>GitHub Palsu</title>
+<style>
+  body { font: 15px system-ui; margin: 0 auto; max-width: 720px; padding: 16px }
+  .repo { border-bottom: 1px solid #ccc; padding: 14px 0 } input { display: block; margin: 8px 0; padding: 8px; width: 320px }
+</style>
+<main id="m"></main>
+<script>
+  // Offline stand-in for a long task: a button below the fold, a password wall, then a form.
+  // The test creates the file "unlock.txt" to play the user typing the password.
+  const m = document.getElementById("m");
+  const names = ["hiresflow", "laung", "pharmasync", "jalur-b", "toko-kue-pecahan"];
+  function home() {
+    m.innerHTML = "<h1>Repository lu</h1>" + Array.from({ length: 30 }, (_, i) =>
+      `<div class="repo">${names[i % 5]}-${i}</div>`).join("") + `<button id="new">New repository</button>`;
+    document.getElementById("new").onclick = wall;
+  }
+  function wall() {
+    m.innerHTML = `<h1>Confirm access</h1><label>Password <input type="password" aria-label="Password"></label>`;
+    scrollTo(0, 0);
+    m.querySelector("input").focus();
+    const t = setInterval(async () => {
+      const r = await fetch("unlock.txt", { cache: "no-store" });
+      if (r.ok) { clearInterval(t); form(); }
+    }, 1000);
+  }
+  function form() {
+    m.innerHTML = `<h1>Create a new repository</h1><label>Repository name <input id="n" aria-label="Repository name"></label>
+      <button id="go">Create repository</button>`;
+    document.getElementById("go").onclick = () => {
+      const n = document.getElementById("n").value.trim();
+      if (!n) return;
+      fetch("/created?name=" + encodeURIComponent(n)).catch(() => {});
+      m.innerHTML = "<h1></h1><p>Repository kosong, siap dipakai.</p>";
+      m.querySelector("h1").textContent = "joanpurbaa / " + n;
+    };
+  }
+  home();
+</script>

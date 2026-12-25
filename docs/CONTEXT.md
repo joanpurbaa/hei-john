@@ -14,9 +14,10 @@ Klik kanan ikon untuk keluar.
 
 ## Alur
 
-1. `src/main.rs`: ikon, popup, mic. Suara jadi teks lewat Speech framework Apple (`id-ID`, diproses di server Apple). Mic terbuka hanya antara Mulai dan Berhenti, dan menutup sendiri tanpa menjalankan apa pun setelah 2 menit diam.
-2. `src/brain.rs`: teks dikirim ke model (API gaya OpenAI). Model memilih satu aksi per giliran, maksimal 30.
-   Pengingat: `src/remind.rs` menyimpan ke `~/Documents/Obsidian Vault/Jhon/Pengingat.md` dan mengeceknya tiap 30 detik.
+1. `src/main.rs`: ikon dan popup. `src/hear.rs`: rekam mic, lalu Whisper di Mac ini mengubahnya jadi teks (sekitar 1 detik). Rekaman langsung dihapus. Mic terbuka hanya antara Mulai dan Berhenti, dan menutup sendiri tanpa menjalankan apa pun setelah 2 menit diam.
+2. `src/memory.rs`: catatan Obsidian di folder `Jhon`. `Memori.md` = fakta tentang Joan dan kosakata nama. `Riwayat.md` = hasil tiap tugas.
+   `src/brain.rs`: teks, memori, dan 5 tugas terakhir dikirim ke model (API gaya OpenAI). Model membuat rencana, lalu satu aksi layar per giliran.
+   Pengingat: `src/remind.rs` menyimpan ke `Pengingat.md` dan mengeceknya tiap 30 detik.
 3. `src/mac.rs`: baca isi jendela depan lewat Accessibility, lalu klik atau ketik.
 
 ## Keputusan
@@ -37,11 +38,25 @@ Klik kanan ikon untuk keluar.
 - Tanpa jam = 10:00. Antara 00:00 dan 04:00, "besok" = tanggal hari ini.
 - Jhon mendaftar sebagai Login Item saat pengingat pertama disimpan.
 
+- Whisper menggantikan Speech Apple. Di rekaman uji yang sama, Apple mendengar "Buka John purba YouTube", Whisper "Buka repo Joan Purba di GitHub". Daftar nama tidak berpengaruh di Speech Apple untuk id-ID.
+- Whisper mengarang teks saat hening ("Terima kasih"), jadi rekaman tanpa suara di atas -45 dB tidak ditranskrip.
+- Tugas hanya selesai lewat tool `finish`. Jawaban teks biasa di tengah tugas ditolak dan model disuruh lanjut. Dulu ini penyebab tugas berhenti setengah jalan, bersama batas 30 langkah dan tidak adanya scroll.
+- Hambatan tidak mematikan tugas, tapi menjeda dengan kotak merah: `ask_user` dari model, dialog password Mac, Brave tidak di depan, model error, dan tiap 60 langkah. Kalau kolom password atau dialognya hilang, Jhon lanjut sendiri.
+- Klik ikon saat Jhon bekerja tidak membatalkan. Hanya Batal atau Option+Space.
+- Memori hanya dari ucapan user, tidak dari isi layar, supaya halaman web tidak bisa menanam perintah. Kata seperti password dan PIN ditolak di kode.
+- Log ada di `~/Library/Logs/Jhon.log`, termasuk teks yang diketik Jhon.
+
+## Pasang Whisper
+
+    brew install whisper-cpp
+    curl -L -o "$HOME/Library/Application Support/Jhon/whisper.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+
 ## Uji
 
     cargo test
     cd tests && python3 -m http.server 8765 --bind 127.0.0.1
-    open Jhon.app --stderr /tmp/jhon.err --args --text "buka http://127.0.0.1:8765/fake-chat.html, terus chat yosephine, bilang halo"
+    open Jhon.app --args --hear REKAMAN.wav
+    open Jhon.app --args --text "buka http://127.0.0.1:8765/fake-chat.html, terus chat yosephine, bilang halo"
 
 Halaman palsu ini meniru WhatsApp. Pesan yang "terkirim" muncul di log server sebagai `/sent?to=...`.
 
@@ -50,3 +65,4 @@ Halaman palsu ini meniru WhatsApp. Pesan yang "terkirim" muncul di log server se
 - 25 Des 2026: versi pertama. Lolos di halaman palsu lewat perintah tertulis. Belum terbukti: suara (log Jhon tidak mencatat pemakaian mic saat diuji), WhatsApp asli, dan Grok (saldo provider di 9router habis, sementara memakai `project-manager`).
 - 25 Des 2026: tombol Mulai/Berhenti. Perbaikan tab berserakan: "buka youtube, terus channel, terus video terakhir" dari 3 tab jadi 1. Suara versi pertama terbukti jalan dari log. Alur Mulai/Berhenti dengan mic asli belum diuji.
 - 25 Des 2026: pengingat lewat Obsidian dan notifikasi Mac. Lolos: dua pengingat dalam satu kalimat, tidak terkirim dua kali, dan pengingat yang lewat saat Jhon mati muncul di popup. Banner macOS belum terbukti, karena izinnya masih tercatat Denied. Belum didukung: pengingat berulang. Belum diuji: restart Mac sungguhan.
+- 26 Des 2026: memori, Whisper lokal, daftar progres di popup, kotak merah, dan jeda sebagai ganti berhenti. Lolos di halaman palsu: tombol di bawah layar, dinding password, dialog password Mac, pindah app di tengah tugas, melanjutkan tugas yang berhenti. Belum diuji: tugas domain DomaiNesia ke Vercel yang asli.

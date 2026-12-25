@@ -10,7 +10,8 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
-    CGWarpMouseCursorPosition,
+    CGScrollEventUnit, CGWarpMouseCursorPosition, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGWindowOwnerName,
 };
 use std::{
     cell::Cell,
@@ -271,6 +272,25 @@ pub struct Screen {
     last: Cell<Option<CGPoint>>,
     /// The browser tab this command works in.
     tab: Option<El>,
+    /// Bundle ID and name of the app this command works in.
+    home: Option<(String, String)>,
+    /// The page inside the window, or the whole window.
+    view: CGRect,
+}
+
+/// macOS asks for a password or Touch ID in a window of its own.
+pub fn password_dialog() -> bool {
+    let Some(list) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0) else {
+        return false;
+    };
+    let list = unsafe { list.cast_unchecked::<CFDictionary<CFString, CFType>>() };
+    list.iter().any(|w| {
+        let owner = w.get(unsafe { kCGWindowOwnerName });
+        let owner = owner
+            .and_then(|o| o.downcast::<CFString>().ok())
+            .map(|o| o.to_string());
+        matches!(owner.as_deref(), Some("SecurityAgent" | "coreautha"))
+    })
 }
 
 fn host(url: &str) -> &str {
@@ -280,6 +300,24 @@ fn host(url: &str) -> &str {
 }
 
 impl Screen {
+    /// Remembers the front app as the one this command works in.
+    pub fn settle_here(&mut self) {
+        self.home = front().map(|(_, name)| (front_bundle(), name));
+    }
+
+    /// Name of the app the user left. None while it is still in front.
+    pub fn away(&self) -> Option<String> {
+        let (id, name) = self.home.as_ref()?;
+        (front_bundle() != *id).then(|| name.clone())
+    }
+
+    pub fn come_back(&self) {
+        if let Some((id, _)) = &self.home {
+            let _ = open(&["-b", id]);
+            ms(800);
+        }
+    }
+
     /// Fails when the user (or a popup) moved another app to the front.
     fn guard(&self) -> Res<()> {
         match front() {
@@ -299,7 +337,7 @@ impl Screen {
         self.pid = pid;
         if !trusted(&front_bundle()) {
             return format!(
-                "LAYAR {name}: Jhon belum diizinkan mengontrol aplikasi ini. Berhenti dan minta user menambah {name} untuk Jhon di System Settings > Privacy & Security > System & App Protection Override."
+                "LAYAR {name}: Jhon belum diizinkan mengontrol aplikasi ini. Panggil ask_user, minta user menambah {name} untuk Jhon di System Settings > Privacy & Security > System & App Protection Override."
             );
         }
         let app = unsafe { AXUIElement::new_application(pid) };
@@ -315,6 +353,8 @@ impl Screen {
             return format!("LAYAR {name}: belum ada jendela");
         };
         let bounds = win.frame;
+        self.view = bounds;
+        let (mut above, mut below, mut found) = (false, false, false);
         let mut out = format!("LAYAR {name}, jendela \"{}\"\n", clip(&win.label, 100));
         // The flag marks page content, so a page's own tabs are not mistaken for browser tabs.
         let mut stack: Vec<(El, bool)> = win.kids.into_iter().rev().map(|k| (k, false)).collect();
@@ -328,7 +368,14 @@ impl Screen {
             }
             let Some(n) = node(&el) else { continue };
             let sized = n.frame.size.width > 1.0 && n.frame.size.height > 1.0;
+            if n.role == "AXWebArea" && !page && !found {
+                (found, self.view) = (true, n.frame);
+            }
             if sized && !overlaps(n.frame, bounds) {
+                if page {
+                    below |= n.frame.origin.y >= bounds.origin.y + bounds.size.height;
+                    above |= n.frame.origin.y + n.frame.size.height <= bounds.origin.y;
+                }
                 continue;
             }
             let shown = sized
@@ -357,6 +404,12 @@ impl Screen {
                 let page = page || n.role == "AXWebArea";
                 stack.extend(n.kids.into_iter().rev().map(|k| (k, page)));
             }
+        }
+        if below {
+            out += "(masih ada isi di BAWAH, pakai scroll down)\n";
+        }
+        if above {
+            out += "(masih ada isi di ATAS, pakai scroll up)\n";
         }
         if let Some(f) = self.focused() {
             out += &format!("FOKUS {} \"{}\"\n", f.role, clip(&f.label, 80));
@@ -439,6 +492,46 @@ impl Screen {
             self.pid = front().map_or(0, |f| f.0);
             self.tab = self.selected_tab();
         }
+        self.home = Some((BROWSER.into(), "Brave".into()));
+        Ok(())
+    }
+
+    /// True while the window shows a password field.
+    pub fn asks_password(&self) -> bool {
+        let app = unsafe { AXUIElement::new_application(self.pid) };
+        let mut stack: Vec<El> = attr_el(&app, "AXFocusedWindow").into_iter().collect();
+        for _ in 0..MAX_VISITS {
+            let Some(el) = stack.pop() else { break };
+            let Some(n) = node(&el) else { continue };
+            if n.subrole == "AXSecureTextField" {
+                return true;
+            }
+            stack.extend(n.kids);
+        }
+        false
+    }
+
+    /// Scrolls most of a page, at the given element or in the middle of the page.
+    pub fn scroll(&self, down: bool, id: Option<usize>) -> Res<()> {
+        self.guard()?;
+        let p = match id {
+            Some(id) => self.target(id)?.1,
+            None => center(self.view),
+        };
+        self.uncovered(p)?;
+        let back = CGEvent::location(CGEvent::new(None).as_deref());
+        CGWarpMouseCursorPosition(p);
+        ms(60);
+        let step = (self.view.size.height.min(1200.0) * 0.16) as i32;
+        for _ in 0..5 {
+            let d = if down { -step } else { step };
+            let e = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, d, 0, 0);
+            CGEvent::post(CGEventTapLocation::HIDEventTap, e.as_deref());
+            ms(30);
+        }
+        ms(150);
+        CGWarpMouseCursorPosition(back);
+        ms(500);
         Ok(())
     }
 
@@ -504,7 +597,8 @@ impl Screen {
         self.mouse_click(p)
     }
 
-    fn mouse_click(&self, p: CGPoint) -> Res<()> {
+    /// Fails when another app covers this point.
+    fn uncovered(&self, p: CGPoint) -> Res<()> {
         let mut hit: *const AXUIElement = ptr::null();
         let mut pid = self.pid;
         unsafe {
@@ -515,8 +609,13 @@ impl Screen {
             }
         }
         if pid != self.pid {
-            return Err("elemen tertutup jendela aplikasi lain".into());
+            return Err("titik itu tertutup jendela aplikasi lain".into());
         }
+        Ok(())
+    }
+
+    fn mouse_click(&self, p: CGPoint) -> Res<()> {
+        self.uncovered(p)?;
         let back = CGEvent::location(CGEvent::new(None).as_deref());
         for t in [
             CGEventType::MouseMoved,
@@ -542,7 +641,7 @@ impl Screen {
             return Err("fokus bukan di kolom teks, klik kolomnya dulu".into());
         }
         if f.subrole == "AXSecureTextField" {
-            return Err("kolom password, Jhon tidak boleh mengisi".into());
+            return Err("kolom password, Jhon tidak boleh mengisi. Panggil ask_user supaya user yang mengisi".into());
         }
         self.type_raw(text);
         ms(900);

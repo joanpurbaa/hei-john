@@ -1,7 +1,7 @@
 //! Reminders live in one Obsidian note. Jhon checks it regularly and notifies when a line is due.
 //! The note is the only storage, so edits made in Obsidian count.
 
-use crate::{Phase, STATE};
+use crate::{Phase, STATE, memory};
 use block2::RcBlock;
 use objc2::runtime::Bool;
 use objc2_foundation::{NSDate, NSDateFormatter, NSError, NSLocale, NSString};
@@ -11,14 +11,14 @@ use objc2_user_notifications::{
     UNNotificationRequest, UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
 };
 use std::{
-    fs, io,
-    path::PathBuf,
+    io,
     ptr::NonNull,
     sync::{Mutex, mpsc},
     time::Duration,
 };
 
 const SORTABLE: &str = "yyyy-MM-dd HH:mm";
+const FILE: &str = "Pengingat.md";
 const SENT: &str = "🔔";
 const HEADER: &str = "# Pengingat Jhon
 
@@ -28,19 +28,6 @@ Centang kalau sudah beres. 🔔 berarti notifnya sudah dikirim. Buat menunda, ga
 
 /// Every read-then-write of the note holds this, because notifications finish on other threads.
 static NOTE: Mutex<()> = Mutex::new(());
-
-fn path() -> Result<PathBuf, String> {
-    let vault = std::env::home_dir()
-        .ok_or("folder home tidak ketemu")?
-        .join("Documents/Obsidian Vault");
-    if !vault.is_dir() {
-        return Err(format!(
-            "vault Obsidian tidak bisa dibuka: {}",
-            vault.display()
-        ));
-    }
-    Ok(vault.join("Jhon/Pengingat.md"))
-}
 
 fn formatter(pattern: &str, locale: &str) -> objc2::rc::Retained<NSDateFormatter> {
     let f = NSDateFormatter::new();
@@ -52,7 +39,7 @@ fn formatter(pattern: &str, locale: &str) -> objc2::rc::Retained<NSDateFormatter
 }
 
 /// Local time in a form that sorts as text.
-fn now() -> String {
+pub fn now() -> String {
     formatter(SORTABLE, "en_US_POSIX")
         .stringFromDate(&NSDate::now())
         .to_string()
@@ -84,18 +71,11 @@ fn open_line(line: &str) -> Option<(&str, &str)> {
 }
 
 fn save(text: &str) -> io::Result<()> {
-    let path = path().map_err(io::Error::other)?;
-    let tmp = path.with_file_name(".Pengingat.tmp");
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&tmp, text)?;
-    fs::rename(tmp, path)
+    memory::save(FILE, text)
 }
 
 fn load() -> io::Result<String> {
-    match fs::read_to_string(path().map_err(io::Error::other)?) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        r => r,
-    }
+    memory::load(FILE)
 }
 
 /// Calls back on another thread. The request's own answer can be stale, so read the real setting.
